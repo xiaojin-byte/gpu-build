@@ -1,0 +1,42 @@
+name: build-acer-metal
+
+on:
+  workflow_dispatch:
+
+jobs:
+  build:
+    runs-on: xcode-27
+    timeout-minutes: 90
+    steps:
+      - name: Enable ssh to localhost
+        run: |
+          mkdir -p ~/.ssh
+          ssh-keygen -t ed25519 -N '' -f ~/.ssh/id_ed25519
+          cat ~/.ssh/id_ed25519.pub >> ~/.ssh/authorized_keys
+          chmod 600 ~/.ssh/authorized_keys
+          printf 'Host localhost\n  StrictHostKeyChecking no\n  UserKnownHostsFile /dev/null\n' >> ~/.ssh/config
+          ssh localhost 'echo LOCALHOST_SSH_OK'
+
+      - name: Install build dependencies
+        run: |
+          export HOMEBREW_NO_AUTO_UPDATE=1
+          brew install meson ninja bison flex pkg-config llvm@22
+          curl --proto '=https' --tlsv1.2 -sSf https://sh.rustup.rs | sh -s -- -y --default-toolchain nightly --profile minimal --component rust-src
+
+      - name: Clone Acer branch and build bundle
+        run: |
+          git clone --depth 1 --branch acer/sfa14-11 https://github.com/nwjq/Snapdragon-Hackintosh.git port
+          cd port
+          export PATH="$HOME/.cargo/bin:$PATH"
+          MAC_HOST=localhost bash tools/stage4-native-metal/prepare-sources-on-mac.sh
+          MAC_HOST=localhost bash tools/stage4-native-metal/build-bundle-on-mac.sh
+          tar -czf "$GITHUB_WORKSPACE/NativeAdrenoMetalV2.tar.gz" -C build/stage4-native-metal NativeAdrenoMetalV2.bundle
+          ls -lh "$GITHUB_WORKSPACE/NativeAdrenoMetalV2.tar.gz"
+          shasum -a 256 "$GITHUB_WORKSPACE/NativeAdrenoMetalV2.tar.gz"
+
+      - name: Upload bundle
+        uses: actions/upload-artifact@v4
+        with:
+          name: NativeAdrenoMetalV2-full
+          path: NativeAdrenoMetalV2.tar.gz
+          if-no-files-found: error
