@@ -1,0 +1,93 @@
+name: build-gpudiag
+
+on:
+  workflow_dispatch:
+
+permissions:
+  contents: write
+
+jobs:
+  build:
+    runs-on: macos-26
+    timeout-minutes: 20
+    steps:
+      - name: Compile C diagnostic tool
+        run: |
+          cat > d.c <<'EOF'
+          #include <IOKit/IOKitLib.h>
+          #include <CoreFoundation/CoreFoundation.h>
+          #include <dlfcn.h>
+          #include <stdio.h>
+          #include <stdint.h>
+
+          static void test_svc(const char *label, io_service_t svc, uint32_t type, int do_tunnel) {
+              io_connect_t conn = 0;
+              kern_return_t kr = IOServiceOpen(svc, mach_task_self(), type, &conn);
+              char cls[128] = {0}, nm[128] = {0};
+              IOObjectGetClass(svc, cls);
+              IORegistryEntryGetName(svc, nm);
+              printf("[%s] cls='%s' name='%s' type=0x%x -> open kr=0x%08x conn=%u\n", label, cls, nm, type, (unsigned)kr, conn);
+              if (kr != KERN_SUCCESS) return;
+              if (do_tunnel) {
+                  uint32_t in[4] = {0x4e544e4c, 0xffffffff, 0, 0};
+                  kern_return_t k2 = IOConnectCallStructMethod(conn, 0, in, sizeof(in), NULL, NULL);
+                  printf("   probe(method=0, out=NULL) kr=0x%08x\n", (unsigned)k2);
+                  uint32_t q[4] = {0x4e544e4c, 1, 0, 0};
+                  uint8_t qo[256] = {0}; size_t qs = sizeof(qo);
+                  kern_return_t k3 = IOConnectCallStructMethod(conn, 0, q, sizeof(q), qo, &qs);
+                  uint32_t *w = (uint32_t *)qo;
+                  printf("   query(abi=1) kr=0x%08x outSize=%zu abi_ver=%u flags=0x%x\n", (unsigned)k3, qs, w[0], w[3]);
+              }
+              IOServiceClose(conn);
+          }
+
+          int main(void) {
+              setvbuf(stdout, NULL, _IONBF, 0);
+              printf("=== IOKit user client probe ===\n");
+              CFMutableDictionaryRef m = IOServiceMatching("IOAccelerator");
+              io_iterator_t it = 0;
+              IOServiceGetMatchingServices(0, m, &it);
+              io_service_t s;
+              while (it && (s = IOIteratorNext(it)) != 0) {
+                  test_svc("IOAccel", s, 0x4147, 1);
+                  test_svc("IOAccel", s, 0, 0);
+                  test_svc("IOAccel", s, 1, 0);
+                  IOObjectRelease(s);
+              }
+              if (it) IOObjectRelease(it);
+
+              CFMutableDictionaryRef m2 = IOServiceMatching("NativeAdrenoGpuPublished");
+              io_service_t s2 = IOServiceGetMatchingService(0, m2);
+              printf("NativeAdrenoGpuPublished port=%u\n", s2);
+              if (s2) {
+                  test_svc("NAGP", s2, 0x4147, 1);
+                  test_svc("NAGP", s2, 0, 1);
+                  IOObjectRelease(s2);
+              }
+
+              printf("=== MTLCreateSystemDefaultDevice probe ===\n");
+              void *h = dlopen("/System/Library/Frameworks/Metal.framework/Metal", RTLD_NOW);
+              void *(*createDev)(void) = dlsym(h, "MTLCreateSystemDefaultDevice");
+              void *(*copyAll)(void) = dlsym(h, "MTLCopyAllDevices");
+              void *dev = createDev ? createDev() : NULL;
+              printf("MTLCreateSystemDefaultDevice = %p\n", dev);
+              void *arr = copyAll ? copyAll() : NULL;
+              printf("MTLCopyAllDevices = %p\n", arr);
+              printf("DIAG_ALL_DONE\n");
+              return 0;
+          }
+          EOF
+          clang -target arm64-apple-macos26.0 -O2 -framework IOKit -framework CoreFoundation d.c -o gpudiag
+          codesign --force --sign - --identifier com.x1e.gpudiag gpudiag
+          codesign --verify --strict gpudiag
+          chmod 755 gpudiag
+          ls -l gpudiag
+          file gpudiag
+
+      - name: Publish to public Release (no login needed to download)
+        uses: softprops/action-gh-release@v2
+        with:
+          tag_name: diag1
+          name: diag1
+          files: gpudiag
+          overwrite_files: true
